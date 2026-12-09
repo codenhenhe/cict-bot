@@ -2,6 +2,7 @@ import os
 from dotenv import load_dotenv
 from neo4j import AsyncGraphDatabase
 import logging
+from app.db.search_indexes import FULLTEXT_INDEX_QUERIES
 from app.scripts.XuLyChuongTrinhDaoTao import CurriculumETL
 from pathlib import Path
 
@@ -29,6 +30,12 @@ class Neo4jConnector:
                 query = f"CREATE CONSTRAINT unique_{label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE"
                 await session.run(query)
                 logger.info(f"Đã tạo constraint cho Label: {label}")
+
+    async def create_fulltext_indexes(self):
+        async with self.driver.session() as session:
+            for query in FULLTEXT_INDEX_QUERIES:
+                result = await session.run(query)
+                await result.consume()
 
     async def add_nodes(self, nodes_data):
         query_template = """
@@ -162,6 +169,7 @@ class Neo4jConnector:
 #     # db.clear_database() 
 #     db.add_nodes(etl.nodes)
 #     db.add_edges(etl.edges)
+#     db.create_fulltext_indexes()
 #     db.create_vector_index()
 
 # except Exception as e:

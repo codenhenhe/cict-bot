@@ -146,5 +146,23 @@ vite.config.ts.timestamp-*
 # Models
 my_model_weights/
 
-# Data pdfs
-# data/pdf/
+# Data
+data/
+backend/data/
+# Danh mục dùng chung giữa chatbot và ingestion
+!backend/app/data/
+!backend/app/data/academic_catalog.json
+
+# Updates
+updates/
+
+# Python: môi trường ảo và cache sinh tự động
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# SQLite, PDF đã tải lên và bản duyệt cục bộ
+/backend/storage/
+/uploads/

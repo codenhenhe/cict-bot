@@ -9,26 +9,33 @@ import pandas as pd
 from pypdf import PdfReader
 from PIL import Image
 from app.scripts.table_extractor import extract_curriculum
+from app.services.academic_catalog import CLC_CODES, UNITS, Unit, canonical_properties, major_by_code, major_by_name, unit_by_name
+from app.services.ingestion.curriculum_review import course_search_text
+from app.services.ingestion.table_parser import extract_course_descriptions, extract_program_information, find_course_codes
 from llama_index.core.schema import TextNode
-from app.scripts.schema import LegalDocProps, MajorProps, DepartmentProps, ProgramProps, FacultyProps, DegreeProps, LevelProps, RefDocProps, TrainingFormProps, TrainingMethodProps, CourseProps, ObjectivesProps, StudyOpportunitiesProps, OutcomeProps
+from app.scripts.schema import LegalDocProps, MajorProps, ProgramProps, DegreeProps, LevelProps, RefDocProps, TrainingFormProps, TrainingMethodProps, CourseProps, ObjectivesProps, StudyOpportunitiesProps, OutcomeProps
 from llama_index.core.node_parser import MarkdownNodeParser
 from llama_index.core import Document
 from app.scripts.Embedding import EmbeddingModel
 
 class CurriculumETL:
-    def __init__(self, pdf_path):
-        self.embedder = EmbeddingModel()
+    def __init__(self, pdf_path, init_embedder: bool = True):
+        self.embedder = EmbeddingModel() if init_embedder else None
         self.pdf_path = pdf_path
         self.nodes = []
         self.edges = []
         self.program_id = "UNKNOWN" 
         self.ma_nganh = "UNKNOWN"
+        self.source_major_code = ""
+        self.source_major_name = ""
         self.ten_nganh = "UNKNOWN"
         self.loai_hinh_dao_tao = "UNKNOWN"
         self.extraction_source = "unknown"
         self.extracted_text_length = 0
         self.section_count = 0
         self.extracted_preview = ""
+        self.extraction_text = ""
+        self.extraction_warnings = []
 
         self.SECTION_CONCEPTS = {
             "MUC_TIEU": ["mục tiêu", "objectives", "goal"],
@@ -303,25 +310,24 @@ class CurriculumETL:
         current_parent_group_id = None  # Node yêu cầu lớn (VD: "10 AV hoặc PV")
         current_sub_group_id = None     # Node nhóm con (VD: "AV", "PV")
         
-        pat_course_code = re.compile(r'[A-Z]{2,3}\d{3}[A-Z]*')
         pat_tong_tc = re.compile(r'Cộng.*?(\d+)\s*TC', re.IGNORECASE)
         pat_bb_tc = re.compile(r'Bắt buộc.*?(\d+)\s*TC', re.IGNORECASE)
         pat_tu_chon_tc = re.compile(r'Tự chọn.*?(\d+)\s*TC', re.IGNORECASE)
         
         created_virtual_nodes = set()
 
-        for _, row in df.iterrows():
-            # Lấy dữ liệu theo vị trí cột (STT:0, Mã:1, Tên:2, TC:3, BB:4, TC:5, TQ:8, SH:9)
-            col_marker = str(row.iloc[0]).strip()
-            col_ma_hp = str(row.iloc[1]).strip().replace(' ', '')
-            col_ten_hp = str(row.iloc[2]).strip()
-            col_tc = str(row.iloc[3]).strip()
-            col_bat_buoc = str(row.iloc[4]).strip()
-            col_tu_chon = str(row.iloc[5]).strip()
-            col_so_tiet_lt = str(row.iloc[6]).strip()
-            col_so_tiet_th = str(row.iloc[7]).strip()
-            col_tien_quyet = str(row.iloc[8]).strip()
-            col_song_hanh = str(row.iloc[9]).strip()
+        source_pages = df.attrs.get("source_pages")
+        for index, (_, row) in enumerate(df.iterrows()):
+            col_marker = str(row["TT"]).strip()
+            col_ma_hp = str(row["Mã học phần"]).strip()
+            col_ten_hp = str(row["Tên học phần"]).strip()
+            col_tc = str(row["Số tín chỉ"]).strip()
+            col_bat_buoc = str(row["Bắt buộc"]).strip()
+            col_tu_chon = str(row["Tự chọn"]).strip()
+            col_so_tiet_lt = str(row["Số tiết LT"]).strip()
+            col_so_tiet_th = str(row["Số tiết TH"]).strip()
+            col_tien_quyet = str(row["Học phần tiên quyết"]).strip()
+            col_song_hanh = str(row["Học phần song hành"]).strip()
 
             # --- 1. XỬ LÝ BLOCK HEADER VÀ RESET TRẠNG THÁI ---
             if "BLOCK_HEADER:" in col_marker:
@@ -378,7 +384,10 @@ class CurriculumETL:
             # A. Nhận diện Node Cha (Yêu cầu tổng - VD: "10 AV hoặc PV")
             if col_tu_chon and col_tu_chon.strip():
                 req_text = col_tu_chon.strip()
-                current_parent_group_id = self._normalize_id(f"{current_block_id}_REQ_{req_text}")
+                parent_group_id = self._normalize_id(f"{current_block_id}_REQ_{req_text}")
+                if parent_group_id != current_parent_group_id:
+                    current_sub_group_id = None
+                current_parent_group_id = parent_group_id
                 
                 if current_parent_group_id not in created_virtual_nodes:
                     p_node = TextNode(
@@ -413,7 +422,7 @@ class CurriculumETL:
                     self._create_relationship(current_parent_group_id, current_sub_group_id, "CO_NHOM_THANH_PHAN")
 
             # --- 4. TẠO NODE HỌC PHẦN VÀ LIÊN KẾT THEO PHÂN CẤP ---
-            ma_hps = pat_course_code.findall(col_ma_hp)
+            ma_hps = find_course_codes(col_ma_hp)
             if not ma_hps:
                 continue
 
@@ -421,25 +430,25 @@ class CurriculumETL:
                 hp_id = self._normalize_id(hp_code)
                 clean_ten_hp = col_ten_hp.replace("(*)", "").strip()
 
-                search_text = (
-                    f"Học phần {hp_code} - {clean_ten_hp} có số tín chỉ là {col_tc}, "
-                    f"số tiết lý thuyết là {col_so_tiet_lt if col_so_tiet_lt else '0'}, "
-                    f"số tiết thực hành là {col_so_tiet_th if col_so_tiet_th else '0'}."
-                )
-                
                 course_node = TextNode(
-                    text=search_text,
                     id_=hp_id,
                     metadata={
                         "type": "HocPhan",
                         "ma_hp": hp_code,
                         "ten_hp": clean_ten_hp,
                         "so_tin_chi": col_tc,
-                        "so_tiet_ly_thuyet": col_so_tiet_lt if col_so_tiet_lt else 0,
-                        "so_tiet_thuc_hanh": col_so_tiet_th if col_so_tiet_th else 0,
+                        "so_tiet_ly_thuyet": col_so_tiet_lt,
+                        "so_tiet_thuc_hanh": col_so_tiet_th,
+                        "noi_dung_tien_quyet": col_tien_quyet,
+                        "noi_dung_song_hanh": col_song_hanh,
+                        "yeu_cau_hoc_phan": str(row["Yêu cầu học phần"]).strip(),
+                        "hoc_ky": str(row["Học kỳ"]).strip(),
+                        "ghi_chu": str(row["Ghi chú"]).strip(),
                         "bat_buoc": True if not current_parent_group_id else False,
                     }
                 )
+                if source_pages:
+                    course_node.metadata["trang_nguon"] = source_pages[index]
                 self.nodes.append(course_node)
                 
                 if current_block_id:
@@ -452,9 +461,9 @@ class CurriculumETL:
                         self._create_relationship(current_block_id, hp_id, "GOM_HOC_PHAN")
 
                 # Thiết lập Quan hệ Tiên quyết/Song hành
-                for pr in pat_course_code.findall(col_tien_quyet):
+                for pr in find_course_codes(col_tien_quyet):
                     self._create_relationship(hp_id, self._normalize_id(pr), "YEU_CAU_TIEN_QUYET")
-                for cr in pat_course_code.findall(col_song_hanh):
+                for cr in find_course_codes(col_song_hanh):
                     self._create_relationship(hp_id, self._normalize_id(cr), "CO_THE_SONG_HANH")
 
     def _group_nodes(self, nodes):
@@ -581,86 +590,106 @@ class CurriculumETL:
         )
         
     def _parse_major(self, content):
-        """Trích xuất ngành"""
-
         cleaned_content = self._remove_italic_bold(content)
-        # Mã ngành
-        ma_nganh_match = re.search(r'Mã ngành:\s*(\d+)', cleaned_content, re.IGNORECASE)
-        ma_nganh = ma_nganh_match.group(1).strip() if ma_nganh_match else "Unknown"
-        self.ma_nganh = ma_nganh
+        code_match = re.search(r'Mã(?: số)? ngành(?: đào tạo)?\s*:\s*(\d{7}[A-Z]?)\b', cleaned_content, re.IGNORECASE)
+        self.source_major_code = code_match.group(1).upper() if code_match else ""
+        name_match = re.search(
+            r'(?:^|\n|\|)[ \t]*(?:Ngành học|Ngành)\s*:\s*(.+?)'
+            r'(?=\s*(?:Mã(?: số)? ngành|Số lượng tín chỉ|Thời gian đào tạo|Hình thức đào tạo|Đơn vị quản lý)|$)',
+            cleaned_content, re.IGNORECASE | re.DOTALL,
+        )
+        self.source_major_name = " ".join(name_match.group(1).split()).strip("| ") if name_match else ""
+        vi_name, _, english = self.source_major_name.partition("(")
+        english = english.rstrip(") ").strip()
+        by_name = major_by_name(vi_name.strip()) or major_by_name(english)
+        major = major_by_code(self.source_major_code) if self.source_major_code else by_name
 
-        # Ngành
-        ten_nganh_match = re.search(r'(Ngành|Ngành học):\s*([^\(]+?\s*\([^\)]+\))', cleaned_content, re.IGNORECASE)
-        ten_nganh = ten_nganh_match.group(2).strip() if ten_nganh_match else "Unknown"
-        ten_nganh_pair = re.match(r'(.+?)\s*\((.+)\)', ten_nganh)
-        if ten_nganh_pair:
-            ten_nganh_vi = ten_nganh_pair.group(1).strip()
-            ten_nganh_en = ten_nganh_pair.group(2).strip()
+        if major:
+            self.ma_nganh = major.id
+            self.ten_nganh = f"{major.name} ({major.english_name})"
+            properties = canonical_properties("Nganh", major.id)
+            if by_name and by_name.id != major.id:
+                self.extraction_warnings.append(
+                    f"Mã ngành {self.source_major_code} và tên gốc «{self.source_major_name}» "
+                    f"chỉ hai ngành khác nhau trong danh mục. Đã ưu tiên mã, cần đối chiếu PDF."
+                )
         else:
-            ten_nganh_vi = ten_nganh
-            ten_nganh_en = "Unknown"
-        self.ten_nganh = f"{ten_nganh_vi} ({ten_nganh_en})"
+            self.ma_nganh = self.source_major_code or "NGANH_CHUA_DOI_CHIEU"
+            self.ten_nganh = self.source_major_name or "Chưa nhận diện ngành"
+            properties = {MajorProps.TEN_VI: vi_name.strip(), MajorProps.TEN_EN: english}
 
-        node = TextNode(
-            text=f"{ten_nganh_vi} ({ten_nganh_en})",
-            id_=ma_nganh,
+        self.nodes.append(TextNode(
+            id_=self.ma_nganh,
+            text=self.ten_nganh,
             metadata={
                 "type": "Nganh",
-                MajorProps.TEN_VI: ten_nganh_vi,
-                MajorProps.TEN_EN: ten_nganh_en,
-            }
-        )
-        self.nodes.append(node)  
+                **properties,
+                "ma_nguon": self.source_major_code,
+                "ten_nguon": self.source_major_name,
+            },
+        ))
+
+    def _add_catalog_unit(self, unit: Unit, source_name=""):
+        existing = next((node for node in self.nodes if node.id_ == unit.id), None)
+        if existing:
+            if source_name and not existing.metadata.get("ten_nguon"):
+                existing.metadata["ten_nguon"] = source_name
+            return
+        self.nodes.append(TextNode(
+            id_=unit.id,
+            text=unit.name,
+            metadata={
+                "type": unit.label,
+                **canonical_properties(unit.label, unit.id),
+                "ten_nguon": source_name,
+            },
+        ))
 
     def _parse_unit(self, content):
-        """Trích xuất Đơn vị quản lý"""
+        unit_match = re.search(r'Đơn vị quản lý\s*:\s*([^\n|]+)', content, re.IGNORECASE)
+        if not unit_match or not unit_match.group(1).strip():
+            return
 
-        unit_match = re.search(r'Đơn vị quản lý:\s*(.+)', content, re.IGNORECASE)
-        ten_don_vi = unit_match.group(1).strip() if unit_match else "Unknown"
+        mentions = [name.strip() for name in re.split(r'[,;]|\s+-\s+(?=Trường|Khoa|Bộ môn)', unit_match.group(1))
+                    if name.strip()]
+        for position, source_name in enumerate(mentions):
+            unit = unit_by_name(source_name)
+            if not unit:
+                self.nodes.append(TextNode(
+                    id_=f"{self.program_id}_DON_VI_{position}",
+                    text=source_name,
+                    metadata={"type": "DonViChuaDoiChieu", "ten_nguon": source_name},
+                ))
+                if position == 0:
+                    self._create_relationship(
+                        self.program_id, f"{self.program_id}_DON_VI_{position}", "QUAN_LY_BOI"
+                    )
+                continue
 
-        bo_mon = re.search(r'Bộ môn\s+([^-\n]+)', ten_don_vi, re.IGNORECASE)
-        if bo_mon:
-            subunit = bo_mon.group(1).strip()
-            ma_don_vi = self._normalize_id(subunit)
-            node = TextNode(
-                text=f"Ngành {self.ten_nganh} thuộc Bộ môn: {subunit}",
-                id_=ma_don_vi,
-                metadata={
-                    "type": "BoMon",
-                    DepartmentProps.TEN: subunit
-                }
-            )
-          
-        else:
-            khoa = re.search(r'Khoa\s+([^,\n-]+)', ten_don_vi, re.IGNORECASE)
-            subunit = khoa.group(1).strip() if khoa else "Unknown"
-            ma_don_vi = self._normalize_id(subunit)
-            node = TextNode(
-                text=f"Ngành {self.ten_nganh} thuộc Khoa: {subunit}",
-                id_=ma_don_vi,
-                metadata={
-                    "type": "Khoa",
-                    FacultyProps.TEN: subunit
-                }
-            )
-
-        self.nodes.append(node)  
-
-        self._create_relationship(
-            source_id=self.ma_nganh,
-            target_id=ma_don_vi,
-            rel_type="THUOC_VE"
-        ) 
+            self._add_catalog_unit(unit, source_name)
+            if position == 0:
+                self._create_relationship(self.program_id, unit.id, "QUAN_LY_BOI")
+            if unit.parent_id:
+                self._add_catalog_unit(UNITS[unit.parent_id])
+                self._create_relationship(unit.id, unit.parent_id, "THUOC_VE")
 
     def _parse_curriculum(self, content, full_text):
         """Trích xuất chương trình đào tạo"""
 
         # Khóa
+        cohort = re.search(
+            r'(?:áp dụng cho\s+kh[oó][aá]|kh[oó][aá] tuyển sinh)\s*:?\s*(\d{2})\b',
+            full_text[:4000], re.IGNORECASE,
+        )
         nam_match = re.search(r'năm\s+(\d{4})', full_text, re.IGNORECASE)
         nam = nam_match.group(1) if nam_match else None
-        k = self._safe_int(nam, 1974) - 1974
+        k = int(cohort.group(1)) if cohort else self._safe_int(nam, 1974) - 1974
 
-        if "chất lượng cao" in full_text.lower():
+        program_intro = (self.source_major_name + "\n" + full_text[:2000]).casefold()
+        is_clc = self.source_major_code in CLC_CODES or bool(
+            re.search(r"chất lượng cao|high quality program", program_intro)
+        )
+        if is_clc:
             loai_hinh = "Chất lượng cao"
             id = f"{self.ma_nganh}_{k}_CLC"
             ngon_ngu = "Tiếng Anh"
@@ -816,8 +845,8 @@ class CurriculumETL:
     def _parse_general_information(self, content, full_text):
         """Trích xuất node ngành, Khoa/bộ môn (đơn vị quản lý), CTĐT trong mục Thông tin chung"""
         self._parse_major(content)
-        self._parse_unit(content)
         self._parse_curriculum(content, full_text)
+        self._parse_unit(content)
     
     def _parse_program_objectives(self, text):
         """Trích xuất mục tiêu đào tạo"""
@@ -1175,7 +1204,7 @@ class CurriculumETL:
 
     def generate_embeddings(self):
         """Gom tất cả các Node và thực hiện embedding theo batch"""
-        if not self.nodes:
+        if not self.nodes or self.embedder is None:
             return
 
         print(f"--> Đang thực hiện embedding cho {len(self.nodes)} nodes...")
@@ -1222,8 +1251,10 @@ class CurriculumETL:
                 "Da thu pymupdf4llm + PyMuPDF + pypdf + OCR nhung deu rong."
             )
 
+        raw_md = unicodedata.normalize("NFC", raw_md)
         self.extracted_text_length = len(raw_md)
-        self.extracted_preview = raw_md[:12000].replace("\n", " ").strip()
+        self.extracted_preview = raw_md[:12000].strip()
+        self.extraction_text = raw_md
         
         print("Đang xử lý lại Header...")
         # refined_md = self._upgrade_markdown_headers(raw_md)
@@ -1254,20 +1285,36 @@ class CurriculumETL:
             raise ValueError("Khong tao duoc section nao de ETL xu ly.")
         self.section_count = len(sections)
 
+        classified_sections = []
         for section in sections:
-            # Tách tiêu đề và nội dung
-            lines = section.text.split('\n', 1)
-            header = lines[0].strip()
-            content = lines[1].strip() if len(lines) > 1 else ""
+            header, _, content = section.text.partition("\n")
+            section_type = self._classify_header(header.strip())
+            classified_sections.append((section_type, content.strip()))
 
-            section_type = self._classify_header(header)
-            
-            print(f"--> Header: '{header}' ===> Detect: {section_type}")
+        general = next((content for kind, content in classified_sections if kind == "THONG_TIN_CHUNG"), "")
+        if re.search(r"Mã(?: số)? ngành(?: đào tạo)?\s*:\s*\d{7}[A-Z]?\b", general, re.IGNORECASE):
+            self._parse_general_information(general, refined_md)
+        else:
+            info = extract_program_information(self.pdf_path)
+            major_code = info.get("ma so nganh dao tao", "")
+            if re.fullmatch(r"\d{7}[A-Z]?", major_code):
+                vietnamese = info["ten chuong trinh (tieng viet)"]
+                english = info.get("ten chuong trinh (tieng anh)", "Unknown")
+                summary = "\n".join([
+                    f"Mã ngành: {major_code}",
+                    f"Ngành: {vietnamese} ({english})",
+                    f"Số lượng tín chỉ: {info.get('so tin chi yeu cau', '')}",
+                    f"Thời gian đào tạo: {info.get('thoi gian dao tao', '')}",
+                    f"Loại văn bằng: {info.get('ten goi van bang', '')}",
+                    f"Hình thức đào tạo: {info.get('hinh thuc dao tao', '')}",
+                    f"Đơn vị quản lý: {info.get('don vi quan ly', '')}",
+                ])
+                self._parse_general_information(summary, refined_md)
+            elif general:
+                self._parse_general_information(general, refined_md)
 
-            if section_type == "THONG_TIN_CHUNG":
-                self._parse_general_information(content, refined_md)
-
-            elif section_type == "MUC_TIEU":
+        for section_type, content in classified_sections:
+            if section_type == "MUC_TIEU":
                 self._parse_program_objectives(content)
 
             elif section_type == "VI_TRI_VIEC_LAM":
@@ -1279,18 +1326,20 @@ class CurriculumETL:
             elif section_type == "THAM_KHAO":
                  self._parse_references(content)
                  
-            elif section_type == "KHUNG_CHUONG_TRINH":
-                df = extract_curriculum(self.pdf_path)
-                self._process_course_table(df)
-            
-            # if self._has_course_table_signature(content):
-            #      print(f"    (Phát hiện bảng môn học ẩn trong mục: {header})")
-            #      self._process_course_table(content)
-                
             elif section_type == "CHUAN_DAU_RA":
                  print(f"--> Đang xử lý Chuẩn đầu ra: {header}")
                  self._process_learning_outcomes(content)
         
+        course_table = extract_curriculum(self.pdf_path)
+        if course_table is not None:
+            self.extraction_warnings.extend(course_table.attrs.get("warnings", []))
+        self._process_course_table(course_table)
+        courses = [node for node in self.nodes if node.metadata.get("type") == "HocPhan"]
+        descriptions = extract_course_descriptions(self.pdf_path, {node.id_ for node in courses})
+        for course in courses:
+            course.metadata.update(descriptions.get(course.id_, {}))
+            course.text = course_search_text(course.id_, course.metadata)
+
         quyet_dinh = sections[0].text.strip() if sections else ""
         if quyet_dinh:
             self._parse_quyet_dinh_ban_hanh(quyet_dinh, refined_md)

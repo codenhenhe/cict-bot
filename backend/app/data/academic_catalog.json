@@ -1,0 +1,34 @@
+{
+  "sources": {
+    "programs": "data/pdf/ChuyenNganh_DaoTao/pdf/k51",
+    "organization": "https://cit.ctu.edu.vn/",
+    "data_science": "https://tuyensinh.ctu.edu.vn/gioi-thieu-nganh/1148-khoa-hoc-du-lieu",
+    "networking_history": "https://cit.ctu.edu.vn/khoa-mang-may-tinh-va-truyen-thong/",
+    "information_technology_history": "https://www.cit.ctu.edu.vn/index.php/cacdonvi/khoa-cong-nghe-thong-tin"
+  },
+  "majors": [
+    {"id": "7320104", "name": "Truyền thông đa phương tiện", "english_name": "Multimedia Communications", "aliases": ["TTĐPT"]},
+    {"id": "7460108", "name": "Khoa học dữ liệu", "english_name": "Data Science", "aliases": ["KHDL"]},
+    {"id": "7480101", "name": "Khoa học máy tính", "english_name": "Computer Science", "aliases": ["KHMT"]},
+    {"id": "7480102", "name": "Mạng máy tính và Truyền thông dữ liệu", "english_name": "Computer Networks and Data Communication", "aliases": ["MMT", "MMT & TTDL", "MMT và TTDL"], "clc_codes": ["7480102C"]},
+    {"id": "7480103", "name": "Kỹ thuật phần mềm", "english_name": "Software Engineering", "aliases": ["KTPM"], "clc_codes": ["7480103C"]},
+    {"id": "7480104", "name": "Hệ thống thông tin", "english_name": "Information Systems", "aliases": ["HTTT"], "clc_codes": ["7480104C"]},
+    {"id": "7480107", "name": "Trí tuệ nhân tạo", "english_name": "Artificial Intelligence", "aliases": ["TTNT"]},
+    {"id": "7480201", "name": "Công nghệ thông tin", "english_name": "Information Technology", "aliases": ["CNTT"], "clc_codes": ["7480201C"]},
+    {"id": "7480202", "name": "An toàn thông tin", "english_name": "Information Security", "aliases": ["ATTT"]}
+  ],
+  "units": [
+    {"id": "CICT", "label": "Truong", "name": "Trường Công nghệ Thông tin và Truyền thông", "aliases": ["Trường CNTT-TT", "Trường CNTT&TT", "CICT"]},
+    {"id": "CICT_KHOA_KHMT", "label": "Khoa", "name": "Khoa Khoa học máy tính", "aliases": ["Khoa KHMT"], "parent_id": "CICT"},
+    {"id": "CICT_KHOA_CNTT", "label": "Khoa", "name": "Khoa Công nghệ thông tin", "aliases": ["Khoa CNTT"], "parent_id": "CICT", "effective_from": "2022-09-29"},
+    {"id": "CICT_KHOA_CNPM", "label": "Khoa", "name": "Khoa Công nghệ phần mềm", "aliases": ["Khoa CNPM"], "parent_id": "CICT"},
+    {"id": "CICT_KHOA_HTTT", "label": "Khoa", "name": "Khoa Hệ thống thông tin", "aliases": ["Khoa HTTT"], "parent_id": "CICT"},
+    {"id": "CICT_KHOA_MMT_TT", "label": "Khoa", "name": "Khoa Mạng máy tính và Truyền thông", "aliases": ["Khoa Mạng máy tính và TT", "Khoa Mạng MT&TT", "Khoa MMT&TT", "Khoa MMT-TT"], "parent_id": "CICT", "effective_from": "2022-09-29"},
+    {"id": "CICT_KHOA_TTDPT", "label": "Khoa", "name": "Khoa Truyền thông đa phương tiện", "aliases": ["Khoa TTĐPT"], "parent_id": "CICT"},
+    {"id": "CTU_KHOA_CNTT_TT", "label": "Khoa", "name": "Khoa Công nghệ thông tin và Truyền thông", "aliases": ["Khoa CNTT&TT", "Khoa CNTT-TT"]},
+    {"id": "CICT_BOMON_KHMT", "label": "BoMon", "name": "Bộ môn Khoa học máy tính", "aliases": ["Bộ môn KHMT"]},
+    {"id": "CICT_BOMON_CNTT", "label": "BoMon", "name": "Bộ môn Công nghệ thông tin", "aliases": ["Bộ môn CNTT"], "effective_until": "2022-09-29"},
+    {"id": "CICT_BOMON_MMT_TT", "label": "BoMon", "name": "Bộ môn Mạng máy tính và Truyền thông", "aliases": ["Bộ môn Mạng máy tính và TT", "Bộ môn MMT&TT"], "effective_from": "2009", "effective_until": "2022-09-29"},
+    {"id": "CICT_BOMON_HTMT_TT", "label": "BoMon", "name": "Bộ môn Hệ thống máy tính và Truyền thông", "aliases": ["Bộ môn Hệ thống máy tính và TT"], "effective_from": "1998", "effective_until": "2009"}
+  ]
+}

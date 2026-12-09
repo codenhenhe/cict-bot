@@ -656,7 +656,7 @@ def save_json_output(data: Dict[str, Any], output_path: str) -> str:
 
 if __name__ == "__main__":
 	SAMPLE_PDF = "data/pdf/ChuyenNganh_DaoTao/pdf/k51/64_7480202_AnToanThongTin.signed.signed.signed.signed.signed.pdf"
-	OUTPUT_JSON = "backend/data/processed/extracted_entities_demo.json"
+	OUTPUT_JSON = str(Path(__file__).resolve().parents[2] / "data" / "processed" / "extracted_entities_demo.json")
 	try:
 		SAMPLE_TEXT = pdf_to_markdown(SAMPLE_PDF)
 	except ModuleNotFoundError:

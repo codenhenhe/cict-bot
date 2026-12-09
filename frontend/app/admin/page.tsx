@@ -1,657 +1,349 @@
-"use client"; // Bắt buộc cho Client Component
+"use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { ChevronLeft, ChevronRight, ClipboardCheck, FileText, Files, Layers3, LogOut, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import IngestionReview, { type ReviewTarget } from "./IngestionReview";
+import UploadPanel from "./UploadPanel";
+import { API_BASE_URL, CATEGORIES, type Category, formatBytes, StageProgress, StatusBadge } from "./workflow";
 
-type UploadJobStatus = "queued" | "processing" | "completed" | "failed";
-
-type UploadJob = {
-  job_id: string;
-  status: UploadJobStatus;
-  category?: UploadCategory;
-  result?: {
-    ingestion_applied?: boolean;
-    nodes?: number;
-    edges?: number;
-    message?: string;
-    extraction_source?: string;
-    extracted_text_length?: number;
-    section_count?: number;
-    extracted_preview?: string;
-  } | null;
-  error?: string | null;
+type Filter = "all" | "processing" | "pending_review" | "committed" | "failed";
+type DocumentRow = {
+  doc_id: string;
+  filename: string;
+  category: Category;
+  file_size: number;
+  status: string;
+  updated_at: string;
+  job_id: string | null;
+  has_staging: boolean;
+  warning_count: number | null;
+  review_note_count: number;
+  error: string | null;
 };
-
-type ItemStatus = "ready" | "uploading" | "queued" | "processing" | "success" | "stored" | "error";
-
-type UploadItem = {
-  localId: string;
-  key: string;
-  file: File;
-  status: ItemStatus;
-  message: string;
-  jobId?: string;
-  extractionSource?: string;
-  extractedTextLength?: number;
-  sectionCount?: number;
-  extractedPreview?: string;
-};
-
-type UploadCategory =
-  | "chuyen_nganh_dao_tao"
-  | "quy_che_hoc_vu"
-  | "huong_dan_thu_tuc"
-  | "thong_bao_ke_hoach";
-
-const CATEGORY_OPTIONS: { value: UploadCategory; label: string }[] = [
-  { value: "chuyen_nganh_dao_tao", label: "Chuyên ngành đào tạo" },
-  { value: "quy_che_hoc_vu", label: "Quy chế học vụ" },
-  { value: "huong_dan_thu_tuc", label: "Hướng dẫn thủ tục" },
-  { value: "thong_bao_ke_hoach", label: "Thông báo kế hoạch" },
+type DocumentList = { documents: DocumentRow[]; total: number; summary: Record<Filter, number> };
+const pageSize = 20;
+const filters: { value: Filter; label: string }[] = [
+  { value: "all", label: "Tất cả trạng thái" },
+  { value: "processing", label: "Đang xử lý" },
+  { value: "pending_review", label: "Chờ duyệt" },
+  { value: "committed", label: "Đã nạp" },
+  { value: "failed", label: "Lỗi" },
 ];
+const metrics = [
+  { key: "all", label: "Tài liệu PDF", icon: Files, tone: "bg-blue-50 text-blue-800" },
+  { key: "processing", label: "Đang xử lý", icon: Layers3, tone: "bg-sky-50 text-sky-800" },
+  { key: "pending_review", label: "Chờ duyệt", icon: ClipboardCheck, tone: "bg-amber-50 text-amber-900" },
+  { key: "committed", label: "Đã nạp", icon: FileText, tone: "bg-emerald-50 text-emerald-800" },
+] as const;
+const updateDate = new Intl.DateTimeFormat("vi-VN", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Bangkok" });
 
-const CATEGORY_LABEL_MAP: Record<UploadCategory, string> = {
-  chuyen_nganh_dao_tao: "Chuyên ngành đào tạo",
-  quy_che_hoc_vu: "Quy chế học vụ",
-  huong_dan_thu_tuc: "Hướng dẫn thủ tục",
-  thong_bao_ke_hoach: "Thông báo kế hoạch",
-};
-
-const API_BASE_URL = "http://localhost:8000";
-
-// Hàm tiện ích để định dạng kích thước file
-const formatBytes = (bytes: number, decimals = 2) => {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
-};
-
-export default function AdminKnowledgeManager() {
+export default function AdminDashboard() {
   const router = useRouter();
-  const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
-  const [dragOver, setDragOver] = useState(false);
-  const [pageMessage, setPageMessage] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState<UploadCategory | "">("");
-  const [selectedDetailItem, setSelectedDetailItem] = useState<UploadItem | null>(null);
-  const pollingRef = useRef<Record<string, number>>({});
+  const [section, setSection] = useState<"documents" | "upload">("documents");
+  const [list, setList] = useState<DocumentList | null>(null);
+  const [listError, setListError] = useState("");
+  const [refreshing, setRefreshing] = useState(true);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [searchInput, setSearchInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [refresh, setRefresh] = useState(0);
+  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [reviewTarget, setReviewTarget] = useState<ReviewTarget | null>(null);
+  const [committedWarnings, setCommittedWarnings] = useState<ReadonlyMap<string, number>>(new Map());
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const isBusy = useMemo(
-    () => uploadItems.some((item) => ["uploading", "queued", "processing"].includes(item.status)),
-    [uploadItems]
-  );
-
-  const summary = useMemo(() => {
-    const count = {
-      ready: 0,
-      uploading: 0,
-      queued: 0,
-      processing: 0,
-      success: 0,
-      stored: 0,
-      error: 0,
-    };
-
-    uploadItems.forEach((item) => {
-      count[item.status] += 1;
-    });
-
-    return count;
-  }, [uploadItems]);
-
-  useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (!token) {
-      router.push("/admin/login");
-    }
+  const onUnauthorized = useCallback(() => {
+    localStorage.removeItem("token");
+    router.replace("/admin/login");
   }, [router]);
+  const reload = useCallback(() => setRefresh((value) => value + 1), []);
 
   useEffect(() => {
-    return () => {
-      Object.values(pollingRef.current).forEach((intervalId) => clearInterval(intervalId));
-      pollingRef.current = {};
-    };
-  }, []);
-
-  const updateItem = (localId: string, patch: Partial<UploadItem>) => {
-    setUploadItems((prev) => prev.map((item) => (item.localId === localId ? { ...item, ...patch } : item)));
-  };
-
-  const clearPolling = (localId: string) => {
-    const intervalId = pollingRef.current[localId];
-    if (intervalId) {
-      clearInterval(intervalId);
-      delete pollingRef.current[localId];
-    }
-  };
-
-  const startPolling = (localId: string, jobId: string, token: string) => {
-    const pollStatus = async () => {
-      try {
-        const response = await fetch(`${API_BASE_URL}/graph/upload/status/${jobId}`, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        });
-
-        if (!response.ok) {
-          if (response.status === 401) {
-            updateItem(localId, { status: "error", message: "Phiên đăng nhập hết hạn." });
-            clearPolling(localId);
-            router.push("/admin/login");
-            return;
-          }
-          throw new Error(`Không lấy được trạng thái: ${response.statusText}`);
-        }
-
-        const data: UploadJob = await response.json();
-        const catLabel = data.category ? CATEGORY_LABEL_MAP[data.category] : "Chưa rõ";
-
-        if (data.status === "queued") {
-          updateItem(localId, {
-            status: "queued",
-            message: `Job ${jobId.slice(0, 8)} (${catLabel}) đang chờ trong hàng đợi.`,
-          });
-          return;
-        }
-
-        if (data.status === "processing") {
-          updateItem(localId, {
-            status: "processing",
-            message: `Job ${jobId.slice(0, 8)} (${catLabel}) đang xử lý.`,
-          });
-          return;
-        }
-
-        if (data.status === "completed") {
-          if (data.result?.ingestion_applied === false) {
-            updateItem(localId, {
-              status: "stored",
-              message: data.result?.message ?? "Đã lưu file, chưa có pipeline ingestion cho thể loại này.",
-            });
-            clearPolling(localId);
-            return;
-          }
-
-          if (typeof data.result?.nodes === "number" && typeof data.result?.edges === "number") {
-            updateItem(localId, {
-              status: "success",
-              message: `Xong: ${data.result.nodes} nodes, ${data.result.edges} edges.`,
-              extractionSource: data.result?.extraction_source,
-              extractedTextLength: data.result?.extracted_text_length,
-              sectionCount: data.result?.section_count,
-              extractedPreview: data.result?.extracted_preview,
-            });
-          } else {
-            updateItem(localId, {
-              status: "success",
-              message: data.result?.message ?? "Upload hoàn tất.",
-              extractionSource: data.result?.extraction_source,
-              extractedTextLength: data.result?.extracted_text_length,
-              sectionCount: data.result?.section_count,
-              extractedPreview: data.result?.extracted_preview,
-            });
-          }
-          clearPolling(localId);
-          return;
-        }
-
-        if (data.status === "failed") {
-          updateItem(localId, {
-            status: "error",
-            message: data.error ?? "Ingestion thất bại.",
-          });
-          clearPolling(localId);
-        }
-      } catch (error) {
-        updateItem(localId, {
-          status: "error",
-          message: "Không thể cập nhật trạng thái job.",
-        });
-        clearPolling(localId);
-        console.error("Poll status error:", error);
-      }
-    };
-
-    pollStatus();
-    const intervalId = window.setInterval(pollStatus, 2500);
-    pollingRef.current[localId] = intervalId;
-  };
-
-  const appendFiles = (incomingFiles: FileList | File[]) => {
-    const files = Array.from(incomingFiles);
-
-    setUploadItems((prev) => {
-      const existingKeys = new Set(prev.map((item) => item.key));
-      const next = [...prev];
-
-      files.forEach((f) => {
-        const key = `${f.name}-${f.size}-${f.lastModified}`;
-        if (existingKeys.has(key)) return;
-
-        next.push({
-          localId: crypto.randomUUID(),
-          key,
-          file: f,
-          status: "ready",
-          message: "Sẵn sàng upload.",
-        });
-      });
-
-      return next;
-    });
-  };
-
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(true);
-  };
-
-  const handleDragLeave = () => {
-    setDragOver(false);
-  };
-
-  const onFileDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      appendFiles(e.dataTransfer.files);
-      setPageMessage("");
-    }
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      appendFiles(e.target.files);
-      setPageMessage("");
-    }
-  };
-
-  const handleRemoveItem = (localId: string) => {
-    clearPolling(localId);
-    setUploadItems((prev) => prev.filter((item) => item.localId !== localId));
-  };
-
-  const uploadSingleFile = async (item: UploadItem, token: string) => {
-    updateItem(item.localId, { status: "uploading", message: "Đang upload file..." });
-
-    const formData = new FormData();
-    formData.append("file", item.file);
-    formData.append("category", selectedCategory);
-
-    const response = await fetch(`${API_BASE_URL}/graph/upload`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      body: formData,
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      if (response.status === 401) {
-        localStorage.removeItem("token");
-        router.push("/admin/login");
-        throw new Error("Phiên đăng nhập hết hạn. Vui lòng đăng nhập lại.");
-      }
-      throw new Error(data?.detail || `Lỗi server: ${response.statusText}`);
-    }
-
-    const returnedJobId = data?.job_id as string | undefined;
-    if (!returnedJobId) {
-      throw new Error("Server không trả về job_id");
-    }
-
-    updateItem(item.localId, {
-      status: "queued",
-      jobId: returnedJobId,
-      message: `Đã upload, đang chờ xử lý (Job ${returnedJobId.slice(0, 8)}).`,
-    });
-
-    startPolling(item.localId, returnedJobId, token);
-  };
-
-  const handleIngest = async () => {
-    if (!selectedCategory) {
-      alert("Vui lòng chọn thể loại tài liệu!");
-      return;
-    }
-
-    if (!uploadItems.length) {
-      alert("Vui lòng chọn file!");
-      return;
-    }
-
     const token = localStorage.getItem("token");
     if (!token) {
-      setPageMessage("Phiên đăng nhập đã hết hoặc chưa đăng nhập. Vui lòng đăng nhập lại.");
-      router.push("/admin/login");
+      onUnauthorized();
       return;
     }
+    const controller = new AbortController();
+    const params = new URLSearchParams({ q: query, status: filter, limit: String(pageSize), offset: String(page * pageSize) });
+    let timer: number;
+    const load = async (showLoading: boolean) => {
+      if (showLoading) setRefreshing(true);
+      let nextInterval = 6000;
+      try {
+        const res = await fetch(API_BASE_URL + "/graph/documents?" + params, {
+          headers: { Authorization: "Bearer " + token }, cache: "no-store", signal: controller.signal,
+        });
+        if (res.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        if (!res.ok) throw new Error("Không tải được danh sách tài liệu.");
+        const updated = await res.json() as DocumentList;
+        if (controller.signal.aborted) return;
+        if (page > 0 && page * pageSize >= updated.total) {
+          setPage(Math.max(0, Math.ceil(updated.total / pageSize) - 1));
+          return;
+        }
+        setList(updated);
+        setListError("");
+        nextInterval = updated.summary.processing ? 2200 : updated.summary.pending_review ? 4500 : 8000;
+      } catch (error) {
+        if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : "Không tải được danh sách tài liệu.");
+      } finally {
+        if (!controller.signal.aborted) {
+          setRefreshing(false);
+          timer = window.setTimeout(() => void load(false), nextInterval);
+        }
+      }
+    };
+    void load(true);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [filter, onUnauthorized, page, query, refresh]);
 
-    setPageMessage(`Bắt đầu upload ${uploadItems.length} file thuộc ${CATEGORY_LABEL_MAP[selectedCategory]}...`);
+  const changeFilter = (value: Filter) => {
+    setFilter(value);
+    setPage(0);
+  };
 
-    const candidates = uploadItems.filter((item) => ["ready", "error"].includes(item.status));
-    if (!candidates.length) {
-      setPageMessage("Không có file nào ở trạng thái sẵn sàng để upload.");
-      return;
-    }
-
+  const remove = async (doc: DocumentRow) => {
+    if (deletingId || !window.confirm("Xóa dữ liệu đã nạp của «" + doc.filename + "» khỏi Neo4j?")) return;
+    const token = localStorage.getItem("token");
+    if (!token) { onUnauthorized(); return; }
+    setDeletingId(doc.doc_id);
+    setNotice(null);
     try {
-      await Promise.all(
-        candidates.map(async (item) => {
-          try {
-            await uploadSingleFile(item, token);
-          } catch (error) {
-            updateItem(item.localId, {
-              status: "error",
-              message: error instanceof Error ? error.message : "Upload thất bại.",
-            });
-          }
-        })
-      );
-
-      setPageMessage("Đã gửi file lên server. Hệ thống đang xử lý theo hàng đợi.");
+      const res = await fetch(API_BASE_URL + "/graph/documents/" + doc.doc_id, {
+        method: "DELETE", headers: { Authorization: "Bearer " + token },
+      });
+      if (res.status === 401) { onUnauthorized(); return; }
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(typeof data?.detail === "string" ? data.detail : "Không xóa được tài liệu.");
+      }
+      setNotice({ text: "Đã xóa dữ liệu khỏi Neo4j." });
+      reload();
     } catch (error) {
-      setPageMessage("Có lỗi kết nối đến server.");
-      console.error("Ingest error:", error);
+      setNotice({ text: error instanceof Error ? error.message : "Không xóa được tài liệu.", error: true });
+    } finally {
+      setDeletingId(null);
     }
   };
 
-  const getStatusBadge = (status: ItemStatus) => {
-    if (status === "success") return "bg-green-100 text-green-700";
-    if (status === "stored") return "bg-slate-100 text-slate-700";
-    if (status === "error") return "bg-red-100 text-red-700";
-    if (status === "processing") return "bg-blue-100 text-blue-700";
-    if (status === "queued") return "bg-amber-100 text-amber-700";
-    if (status === "uploading") return "bg-indigo-100 text-indigo-700";
-    return "bg-gray-100 text-gray-700";
-  };
-
-  const getStatusLabel = (status: ItemStatus) => {
-    if (status === "ready") return "Sẵn sàng";
-    if (status === "uploading") return "Đang upload";
-    if (status === "queued") return "Đang xếp hàng";
-    if (status === "processing") return "Đang xử lý";
-    if (status === "success") return "Thành công";
-    if (status === "stored") return "Đã lưu";
-    return "Lỗi";
-  };
+  const total = list?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 p-5 md:p-8 font-sans">
-      <div className="max-w-6xl mx-auto space-y-8">
-        <header className="flex items-center justify-between pb-5 border-b border-slate-200">
-          <div>
-            <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight text-slate-950">
-              Nạp dữ liệu cho Neo4j Graph Database
-            </h1>
-            <p className="text-sm md:text-base text-slate-600 mt-2">
-              Giao diện upload nhiều file, theo dõi realtime theo từng job.
-            </p>
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <div className="rounded-xl bg-blue-700 p-2 text-white"><Layers3 aria-hidden="true" size={20} /></div>
+            <span className="font-bold">CICTBot Admin</span>
           </div>
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-full bg-slate-200 flex items-center justify-center text-slate-500 font-bold">L</div>
-            <span className="text-sm font-medium text-slate-700">Admin1</span>
-          </div>
-        </header>
-
-        <main className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <section className="lg:col-span-2 space-y-6">
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-              <h2 className="text-xl font-semibold mb-1 text-slate-900">Thêm tài liệu mới</h2>
-              <p className="text-slate-500 mb-6">Kéo thả nhiều file PDF hoặc nhấn để chọn nhiều file.</p>
-
-              <div className="mb-5">
-                <label htmlFor="category-select" className="block text-sm font-semibold text-slate-700 mb-2">
-                  Chọn thể loại tài liệu
-                </label>
-                <select
-                  id="category-select"
-                  value={selectedCategory}
-                  onChange={(e) => setSelectedCategory(e.target.value as UploadCategory | "")}
-                  className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  <option value="">-- Chọn thể loại --</option>
-                  {CATEGORY_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={onFileDrop}
-                className={`relative border-2 border-dashed rounded-2xl p-10 text-center transition-all ${
-                  dragOver ? "border-blue-500 bg-blue-50" : "border-slate-300 hover:border-slate-400"
-                }`}
-              >
-                <svg className={`w-14 h-14 mx-auto mb-4 ${dragOver ? "text-blue-500" : "text-slate-300"}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                </svg>
-                <label htmlFor="file-upload" className="cursor-pointer">
-                  <span className="text-lg font-semibold text-blue-600">Kéo thả nhiều file PDF</span>
-                  <span className="text-lg text-slate-600"> hoặc nhấn để chọn</span>
-                  <input id="file-upload" type="file" multiple accept="application/pdf" onChange={handleFileChange} className="sr-only" />
-                </label>
-                <p className="mt-3 text-sm text-slate-400">Mỗi file tối đa 50MB, có thể upload cùng lúc nhiều file.</p>
-              </div>
-
-              {pageMessage && (
-                <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
-                  {pageMessage}
-                </div>
-              )}
-            </div>
-
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-lg font-semibold text-slate-900">Danh sách file</h3>
-                <span className="text-sm text-slate-500">{uploadItems.length} file</span>
-              </div>
-
-              {!uploadItems.length && (
-                <div className="rounded-xl border border-dashed border-slate-300 px-4 py-8 text-center text-slate-500">
-                  Chưa có file nào được chọn.
-                </div>
-              )}
-
-              <div className="space-y-3 max-h-90 overflow-auto pr-1">
-                {uploadItems.map((item) => (
-                  <div key={item.localId} className="rounded-xl border border-slate-200 bg-white px-4 py-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="font-medium text-slate-900 truncate">{item.file.name}</p>
-                        <p className="text-xs text-slate-500 mt-1">{formatBytes(item.file.size)}</p>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <span className={`text-xs px-2.5 py-1 rounded-full font-medium ${getStatusBadge(item.status)}`}>
-                          {getStatusLabel(item.status)}
-                        </span>
-                        {item.status !== "uploading" && item.status !== "queued" && item.status !== "processing" && (
-                          <button onClick={() => handleRemoveItem(item.localId)} className="text-slate-400 hover:text-slate-700" aria-label="Remove file">
-                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <p className="text-xs text-slate-500 mt-2 truncate">{item.message}</p>
-
-                    {(item.extractionSource || typeof item.extractedTextLength === "number") && (
-                      <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
-                        <p className="text-[11px] font-semibold text-slate-700 mb-2">Thông tin trích xuất</p>
-                        <div className="flex flex-wrap gap-2 text-[11px]">
-                          <span className="px-2 py-1 rounded bg-white border border-slate-200 text-slate-700">
-                            Nguồn: {item.extractionSource ?? "unknown"}
-                          </span>
-                          <span className="px-2 py-1 rounded bg-white border border-slate-200 text-slate-700">
-                            Ký tự: {item.extractedTextLength ?? 0}
-                          </span>
-                          <span className="px-2 py-1 rounded bg-white border border-slate-200 text-slate-700">
-                            Sections: {item.sectionCount ?? 0}
-                          </span>
-                        </div>
-
-                        {item.extractedPreview && (
-                          <div className="mt-2 text-[11px] text-slate-600 bg-white border border-slate-200 rounded p-2">
-                            <p className="font-medium mb-1">Preview:</p>
-                            <p className="line-clamp-3">{item.extractedPreview}</p>
-                          </div>
-                        )}
-
-                        <div className="mt-2 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedDetailItem(item)}
-                            className="text-xs px-3 py-1.5 rounded-md bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
-                          >
-                            Xem chi tiết
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-
-          <aside className="space-y-6">
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5">
-              <h3 className="text-lg font-semibold text-slate-900">Bắt đầu xử lý</h3>
-              <p className="text-sm text-slate-500">Upload nhiều file cùng lúc, backend sẽ xếp hàng xử lý tuần tự.</p>
-
-              <button
-                onClick={handleIngest}
-                disabled={isBusy || !uploadItems.length}
-                className={`w-full flex items-center justify-center gap-2 py-3.5 rounded-xl font-semibold text-white transition-all ${
-                  isBusy || !uploadItems.length
-                    ? "bg-slate-400 cursor-not-allowed"
-                    : "bg-blue-600 hover:bg-blue-700 shadow-sm shadow-blue-200"
-                }`}
-              >
-                {isBusy ? (
-                  <>
-                    <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                    Đang gửi và theo dõi jobs...
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
-                    Upload {uploadItems.length} file
-                  </>
-                )}
-              </button>
-            </div>
-
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-              <h4 className="text-sm font-semibold text-slate-900 mb-4">Tổng quan trạng thái</h4>
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
-                  <p className="text-slate-500">Sẵn sàng</p>
-                  <p className="font-semibold text-slate-900">{summary.ready}</p>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
-                  <p className="text-slate-500">Đang upload</p>
-                  <p className="font-semibold text-slate-900">{summary.uploading}</p>
-                </div>
-                <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2">
-                  <p className="text-amber-700">Đợi xử lý</p>
-                  <p className="font-semibold text-amber-900">{summary.queued}</p>
-                </div>
-                <div className="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2">
-                  <p className="text-blue-700">Đang xử lý</p>
-                  <p className="font-semibold text-blue-900">{summary.processing}</p>
-                </div>
-                <div className="rounded-lg bg-green-50 border border-green-200 px-3 py-2">
-                  <p className="text-green-700">Thành công</p>
-                  <p className="font-semibold text-green-900">{summary.success}</p>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
-                  <p className="text-slate-700">Đã lưu</p>
-                  <p className="font-semibold text-slate-900">{summary.stored}</p>
-                </div>
-                <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2">
-                  <p className="text-red-700">Lỗi</p>
-                  <p className="font-semibold text-red-900">{summary.error}</p>
-                </div>
-              </div>
-            </div>
-          </aside>
-        </main>
-
-        <footer className="text-center pt-6 border-t border-slate-200 text-slate-400 text-sm">
-          CIT GraphRAG
-        </footer>
-      </div>
-
-      {selectedDetailItem && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] p-4 flex items-center justify-center"
-          onClick={() => setSelectedDetailItem(null)}
-        >
-          <div
-            className="w-full max-w-3xl max-h-[85vh] overflow-hidden rounded-2xl bg-white shadow-2xl border border-slate-200"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <div>
-                <h3 className="text-lg font-semibold text-slate-900">Chi tiết trích xuất</h3>
-                <p className="text-xs text-slate-500 mt-0.5 truncate max-w-130">{selectedDetailItem.file.name}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedDetailItem(null)}
-                className="text-slate-500 hover:text-slate-800"
-                aria-label="Đóng"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto max-h-[calc(85vh-70px)] space-y-4">
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                  <p className="text-slate-500 text-xs">Trạng thái</p>
-                  <p className="font-semibold text-slate-900">{getStatusLabel(selectedDetailItem.status)}</p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                  <p className="text-slate-500 text-xs">Kích thước</p>
-                  <p className="font-semibold text-slate-900">{formatBytes(selectedDetailItem.file.size)}</p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                  <p className="text-slate-500 text-xs">Nguồn trích xuất</p>
-                  <p className="font-semibold text-slate-900">{selectedDetailItem.extractionSource ?? "unknown"}</p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                  <p className="text-slate-500 text-xs">Số ký tự / Section</p>
-                  <p className="font-semibold text-slate-900">{selectedDetailItem.extractedTextLength ?? 0} / {selectedDetailItem.sectionCount ?? 0}</p>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-white p-3">
-                <p className="text-xs text-slate-500 mb-2">Thông báo xử lý</p>
-                <p className="text-sm text-slate-800 whitespace-pre-wrap">{selectedDetailItem.message}</p>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-white p-3">
-                <p className="text-xs text-slate-500 mb-2">Nội dung trích xuất (preview)</p>
-                <pre className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-[45vh] overflow-auto">
-{selectedDetailItem.extractedPreview || "Chưa có dữ liệu preview."}
-                </pre>
-              </div>
-            </div>
+          <div className="flex items-center gap-2 sm:gap-4">
+            <Link href="/" className="rounded-lg px-2 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100">Chatbot</Link>
+            <button type="button" onClick={onUnauthorized} className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100">
+              <LogOut aria-hidden="true" size={16} /> Đăng xuất
+            </button>
           </div>
         </div>
+        <nav aria-label="Mục quản trị" className="mx-auto flex max-w-7xl gap-5 px-4 sm:px-6">
+          <button type="button" onClick={() => setSection("documents")} aria-current={section === "documents" ? "page" : undefined}
+            className={"border-b-2 px-1 py-2.5 text-sm font-semibold " + (section === "documents" ? "border-blue-700 text-blue-800" : "border-transparent text-slate-600")}>
+            Tài liệu
+          </button>
+          <button type="button" onClick={() => setSection("upload")} aria-current={section === "upload" ? "page" : undefined}
+            className={"inline-flex items-center gap-1.5 border-b-2 px-1 py-2.5 text-sm font-semibold " + (section === "upload" ? "border-blue-700 text-blue-800" : "border-transparent text-slate-600")}>
+            <Plus aria-hidden="true" size={16} /> Thêm tài liệu
+          </button>
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
+        {notice && (
+          <div role={notice.error ? "alert" : "status"} className={"rounded-lg border px-4 py-3 text-sm " +
+            (notice.error ? "border-red-200 bg-red-50 text-red-800" : "border-emerald-200 bg-emerald-50 text-emerald-800")}>
+            {notice.text}
+          </div>
+        )}
+        {section === "documents" && (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Tài liệu hệ thống</h1>
+              <button type="button" onClick={() => setSection("upload")}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800">
+                <Plus aria-hidden="true" size={18} /> Thêm PDF
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              {metrics.map(({ key, label, icon: Icon, tone }) => (
+                <button key={key} type="button" onClick={() => changeFilter(key)} aria-pressed={filter === key}
+                  className={"flex items-center gap-3 rounded-xl border bg-white p-3 text-left shadow-sm sm:p-4 " +
+                    (filter === key ? "border-blue-300 ring-1 ring-blue-100" : "border-slate-200 hover:border-blue-300")}>
+                  <span className={"rounded-lg p-2 " + tone}><Icon aria-hidden="true" size={19} /></span>
+                  <span>
+                    <span className="block text-xs font-medium text-slate-600 sm:text-sm">{label}</span>
+                    <span className="block text-xl font-semibold tabular-nums">{list?.summary[key] ?? "—"}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <section aria-labelledby="documents-heading" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 sm:px-5">
+                <h2 id="documents-heading" className="font-semibold">Danh sách PDF</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <form role="search" onSubmit={(event) => {
+                    event.preventDefault();
+                    setPage(0);
+                    const next = searchInput.trim();
+                    if (next === query) reload();
+                    else setQuery(next);
+                  }} className="flex min-w-0 items-center rounded-lg border border-slate-300 bg-white">
+                    <input type="search" value={searchInput} onChange={(event) => setSearchInput(event.target.value)}
+                      aria-label="Tìm theo tên PDF" placeholder="Tìm theo tên PDF"
+                      className="min-w-0 max-w-44 rounded-l-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-300" />
+                    <button type="submit" aria-label="Tìm tài liệu" className="rounded-r-lg px-2.5 py-2 text-slate-600 hover:bg-slate-100">
+                      <Search size={17} />
+                    </button>
+                  </form>
+                  <select aria-label="Lọc theo trạng thái" value={filter} onChange={(event) => changeFilter(event.target.value as Filter)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                    {filters.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}
+                  </select>
+                  <button type="button" onClick={reload} disabled={refreshing} aria-label="Làm mới danh sách"
+                    className="rounded-lg border border-slate-300 px-2.5 py-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50">
+                    <RefreshCw size={17} className={refreshing ? "motion-safe:animate-spin" : undefined} />
+                  </button>
+                </div>
+              </div>
+              {listError && <p role="alert" className="border-b border-red-100 bg-red-50 px-5 py-3 text-sm text-red-800">{listError}</p>}
+              {refreshing && (
+                <div role="progressbar" aria-label="Đang tải danh sách PDF" className="h-1 overflow-hidden bg-blue-50">
+                  <div className="h-full w-1/3 rounded-full bg-blue-500 motion-safe:animate-pulse" />
+                </div>
+              )}
+              {list?.documents.length ? (
+                <div className="overflow-x-auto">
+                  <table aria-busy={refreshing} className="w-full min-w-[830px] text-left text-sm">
+                    <thead className="bg-slate-50 text-xs text-slate-600">
+                      <tr>
+                        <th scope="col" className="w-16 px-4 py-3 text-right font-semibold">STT</th>
+                        {["Tệp PDF", "Loại tài liệu", "Trạng thái", "Cập nhật", "Thao tác"].map((header) => (
+                          <th scope="col" key={header} className="px-5 py-3 font-semibold">{header}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {list.documents.map((doc, index) => {
+                        const jobId = doc.job_id;
+                        const reviewable = jobId && doc.has_staging && ["pending_review", "committed", "failed"].includes(doc.status);
+                        return (
+                          <tr key={doc.doc_id} className="align-top hover:bg-slate-50/60">
+                            <td className="px-4 py-3 text-right tabular-nums text-slate-600">{page * pageSize + index + 1}</td>
+                            <th scope="row" className="max-w-sm px-5 py-3">
+                              <div className="flex items-start gap-2.5">
+                                <FileText aria-hidden="true" className="mt-0.5 shrink-0 text-slate-500" size={18} />
+                                <div className="min-w-0">
+                                  <p className="break-words font-semibold">{doc.filename}</p>
+                                  <p className="mt-1 text-xs font-normal text-slate-600">{formatBytes(doc.file_size)}</p>
+                                </div>
+                              </div>
+                            </th>
+                            <td className="px-5 py-3 text-slate-700">{CATEGORIES[doc.category] ?? doc.category}</td>
+                            <td className="min-w-40 px-5 py-3">
+                              <div className="space-y-2" aria-live="polite">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <StatusBadge status={doc.status} />
+                                  {([
+                                    [doc.warning_count ?? 0, "cảnh báo", "text-amber-900"],
+                                    [doc.review_note_count ?? 0, "ghi chú", "text-blue-800"],
+                                  ] as const).map(([count, label, color]) => count > 0 && (
+                                    jobId && doc.has_staging ? (
+                                      <button key={label} type="button" className={"text-xs underline-offset-2 hover:underline " + color}
+                                        onClick={() => setReviewTarget({ jobId, filename: doc.filename, status: doc.status, focusMessages: true })}>
+                                        {count} {label}
+                                      </button>
+                                    ) : <span key={label} className={"text-xs " + color}>{count} {label}</span>
+                                  ))}
+                                </div>
+                                <StageProgress status={doc.status} />
+                                {doc.error && <p className="max-w-56 break-words text-xs text-red-700">{doc.error}</p>}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-5 py-3 text-slate-600">
+                              <time dateTime={doc.updated_at}>{updateDate.format(new Date(doc.updated_at))}</time>
+                            </td>
+                            <td className="px-5 py-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {jobId && (
+                                  <button type="button"
+                                    onClick={() => setReviewTarget({ jobId, filename: doc.filename, status: doc.status, pdfOnly: !reviewable })}
+                                    className={"whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-semibold " +
+                                      (doc.status === "pending_review" ? "bg-blue-50 text-blue-800 hover:bg-blue-100" : "border border-slate-300 text-slate-700 hover:bg-slate-100")}>
+                                    {reviewable ? doc.status === "pending_review" ? "Kiểm duyệt" : "Xem chi tiết" : "Xem PDF"}
+                                  </button>
+                                )}
+                                {doc.status === "committed" && (
+                                  <button type="button" onClick={() => void remove(doc)} disabled={deletingId !== null}
+                                    aria-label={"Xóa " + doc.filename + " khỏi Neo4j"} title="Xóa khỏi Neo4j"
+                                    className="rounded-lg p-2 text-slate-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50">
+                                    <Trash2 size={16} />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : !refreshing && !listError ? (
+                <div className="px-5 py-10 text-center text-sm text-slate-600">
+                  <p>{query || filter !== "all" ? "Không có PDF phù hợp." : "Chưa có tài liệu PDF trên hệ thống."}</p>
+                  {!query && filter === "all" && (
+                    <button type="button" className="mt-2 font-semibold text-blue-800 hover:underline" onClick={() => setSection("upload")}>Thêm PDF đầu tiên</button>
+                  )}
+                </div>
+              ) : null}
+              {total > 0 && (
+                <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-5 py-3 text-xs text-slate-600">
+                  <p>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, total)} / {total} PDF</p>
+                  {pages > 1 && (
+                    <div className="flex items-center gap-2">
+                      <button type="button" aria-label="Trang trước" disabled={page === 0 || refreshing} onClick={() => setPage(page - 1)}
+                        className="rounded-md border border-slate-300 p-1 disabled:opacity-40"><ChevronLeft size={17} /></button>
+                      <span>Trang {page + 1} / {pages}</span>
+                      <button type="button" aria-label="Trang sau" disabled={page + 1 >= pages || refreshing} onClick={() => setPage(page + 1)}
+                        className="rounded-md border border-slate-300 p-1 disabled:opacity-40"><ChevronRight size={17} /></button>
+                    </div>
+                  )}
+                </footer>
+              )}
+            </section>
+          </>
+        )}
+        <div hidden={section !== "upload"}>
+          <UploadPanel onReview={setReviewTarget} onDocumentChange={reload} onUnauthorized={onUnauthorized} committedWarnings={committedWarnings} />
+        </div>
+      </main>
+
+      {reviewTarget && (
+        <IngestionReview key={reviewTarget.jobId} target={reviewTarget} apiUrl={API_BASE_URL} onClose={() => setReviewTarget(null)}
+          onSaved={reload} onCommitted={(result) => {
+            setCommittedWarnings((current) => new Map(current).set(reviewTarget.jobId, result.warnings?.length ?? 0));
+            setNotice({ text: "Đã nạp " + reviewTarget.filename + " vào Neo4j." });
+            setReviewTarget(null);
+            reload();
+          }} />
       )}
     </div>
   );

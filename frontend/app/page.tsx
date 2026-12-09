@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from "react"
 import { 
   Send, Loader2, MessageSquare, Plus, User, Bot, 
-  Trash2, Github, Copy, ThumbsUp, RefreshCw, Share2 
+  Github, Copy, ThumbsUp, RefreshCw, Share2
 } from "lucide-react"
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -46,7 +46,7 @@ export default function Chat() {
     )
   }
 
-  const handleSend = async (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent | React.KeyboardEvent<HTMLTextAreaElement>) => {
     e.preventDefault()
     if (!input.trim() || status === "streaming") return
 
@@ -204,14 +204,18 @@ export default function Chat() {
                   </div>
                   
                   <div className={`flex flex-col gap-2 max-w-[85%] ${m.role === "user" ? "items-end" : "items-start"}`}>
-                    <div className={`p-4 rounded-2xl text-[15px] leading-7 transition-all ${
+                    <div className={`p-4 rounded-2xl text-[15px] transition-all ${
                       m.role === "user" 
-                        ? "bg-blue-600 text-white shadow-blue-100 shadow-lg rounded-tr-none" 
-                        : "bg-white border border-slate-200 text-slate-800 shadow-sm rounded-tl-none hover:border-slate-300"
+                        ? "bg-blue-600 text-white shadow-blue-100 shadow-lg rounded-tr-none leading-7"
+                        : "bg-white border border-slate-200 text-slate-800 shadow-sm rounded-tl-none hover:border-slate-300 leading-6"
                     }`}>
                       {/* Markdown Rendering for Professional Look */}
                       <article className={`prose prose-sm max-w-none ${m.role === 'user' ? 'prose-invert' : 'prose-slate'}`}>
-                        <div className="whitespace-pre-wrap break-words [&_p]:mb-2">
+                        <div className={`break-words ${
+                          m.role === "user"
+                            ? "whitespace-pre-wrap"
+                            : "space-y-2 whitespace-normal [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
+                        }`}>
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>
                             {m.parts?.[0]?.text}
                           </ReactMarkdown>
@@ -261,8 +265,7 @@ export default function Chat() {
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault()
-                      handleSend(e as any)
+                      handleSend(e)
                     }
                   }}  
                   placeholder="Hỏi bất cứ điều gì về học vụ CTU..."

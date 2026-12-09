@@ -1,182 +1,111 @@
-# CICTBot — Trợ lý ảo Hỏi đáp Thông tin Giáo dục Đại học (CTU GraphRAG)
+# CICTBot
 
-**CICTBot** là hệ thống trợ lý ảo hỗ trợ hỏi đáp thông tin **Chương trình đào tạo (CTĐT)** và **Quy chế học vụ (QCHV)** cho **Trường Công nghệ Thông tin và Truyền thông – Đại học Cần Thơ (CTU)**, được xây dựng dựa trên kiến trúc **GraphRAG** (kết hợp **Mô hình ngôn ngữ lớn**, **Đồ thị tri thức Neo4j** và **Tìm kiếm ngữ nghĩa Vector**).
+CICTBot là trợ lý tư vấn của Trường Công nghệ Thông tin và Truyền thông, Đại học Cần Thơ.
+Chatbot trả lời câu hỏi về chương trình đào tạo, học phần và quy chế học vụ dựa trên dữ liệu được nạp vào Neo4j.
 
----
-
-## Kiến trúc tổng thể hệ thống
-
-Hệ thống được thiết kế gồm 2 phân hệ chính: **Website Chatbot tư vấn** và **Pipeline xây dựng & khai thác Đồ thị tri thức (GraphRAG)**.
-
-### 1. Quy trình xử lý truy vấn người dùng
+## Kiến trúc chatbot
 
 ```mermaid
 flowchart TD
-    U[Người dùng gửi câu hỏi] --> A["Bộ phân tích tổng hợp (Qwen3.5-9B)"]
-    A --> B{"Cần truy vấn?"}
-    B -- Không --> G["LLM sinh câu trả lời"]
-    B -- Có --> C{"Xác định phân hệ"}
-    C -- "QCHV" --> D[Xử lý Quy chế học vụ]
-    C -- "CTĐT" --> E["Graph Search (Text-to-Cypher trên Neo4j)"]
-    D --> F{"Đánh giá kết quả (Context Evaluator)"}
-    E --> F
-    F -- "Đủ thông tin hoặc đã fallback" --> G
-    F -- "Chưa đủ thông tin (Fallback tối đa 1 lần)" --> H["Vector Search (BGE-M3) / Query Rewrite"]
-    H --> F
-    G --> I[Câu trả lời cuối cùng]
+    Q[Người dùng đặt câu hỏi] --> R["Qwen3 4B phân tích ý định và trích xuất thực thể"]
+    R --> C{"Cần tra cứu dữ liệu?"}
+    C -- Không --> A["Qwen3 4B sinh câu trả lời"]
+    C -- Có --> T{"Có mẫu truy vấn phù hợp?"}
+    T -- Có --> E["Đối chiếu mã, Full-text và BGE-M3 để chuẩn hóa thực thể"]
+    E --> N["Chạy mẫu Cypher tham số hóa trong Neo4j"]
+    N -- Có dữ liệu --> A
+    N -- Thống kê số học phần --> F
+    T -- Không --> V["Tìm vector và mở rộng đồ thị 1–2 hop"]
+    N -- Thiếu dữ liệu --> V
+    V -- Có dữ liệu --> A
+    V -- Thiếu dữ liệu --> M[Thông báo chưa tìm thấy dữ liệu]
+    A --> F[Lọc emoji và trả kết quả]
 ```
 
-Chi tiết từng bước:
-1. **Bộ phân tích tổng hợp (`Qwen3.5-9B`)**:
-   - Xác định câu hỏi có cần tra cứu cơ sở dữ liệu hay không (`need_query`).
-   - Phân loại phân hệ (`ctdt` hoặc `quy_che`) và ý định (`factual`, `relational`, `rule`).
-   - Trích xuất thực thể (`entities`) và viết lại truy vấn (`rewritten_query`) theo bảng chuẩn hóa từ viết tắt CTU (`KHMT`, `KTPM`, `CNTT`, `HTTT`, `MMT & TTDL`, `ATTT`, `TTNT`, `KHDL`, `TC`, `HP`, `CTĐT`, `QCHV`, `HK`).
-2. **Truy xuất thông tin theo phân hệ**:
-   - **CTĐT (Graph Search)**: Chuyển đổi câu hỏi đã chuẩn hóa thành truy vấn **Cypher** dựa trên Graph Schema Neo4j, kiểm tra an toàn trước khi thực thi và định dạng kết quả thành ngữ cảnh có cấu trúc.
-   - **QCHV**: Định tuyến sang pipeline xử lý văn bản quy chế học vụ.
-3. **Đánh giá ngữ cảnh (Context Evaluator)**:
-   - Kiểm tra ngữ cảnh thu được đã đủ để trả lời câu hỏi hay chưa.
-   - Nếu thiếu thông tin hoặc Graph Search không trả về kết quả, hệ thống kích hoạt **Fallback (tối đa 1 lần)** sang **Vector Search** (sử dụng embedding `BGE-M3`) hoặc viết lại truy vấn (`query rewrite`).
-4. **Sinh câu trả lời ràng buộc ngữ cảnh (Context-Grounded Generation)**:
-   - Tổng hợp ngữ cảnh và câu hỏi đưa vào LLM (`Qwen3.5-9B`) với ràng buộc nghiêm ngặt: chỉ sử dụng thông tin có trong ngữ cảnh truy xuất được, không suy đoán hay thêm kiến thức bên ngoài.
+1. **Định tuyến.** Qwen3 trả về JSON gồm `needs_rag`, `domain`, `intent`, `slots` và `rewritten_query`. Các slot chứa mã hoặc tên học phần, ngành, đơn vị, khối kiến thức, khóa và hệ đào tạo. Câu hỏi nối tiếp có thể kế thừa thông tin từ lịch sử hội thoại.
+2. **Tầng chính.** Chatbot đối chiếu mã học phần và mã ngành với Neo4j. Danh mục bí danh, chỉ mục Full-text và BGE-M3 hỗ trợ chuẩn hóa tên. Những intent có mẫu chạy Cypher tham số hóa với bộ lọc lấy từ các slot.
+3. **Tầng dự phòng.** BGE-M3 tìm các node liên quan trên `global_knowledge_index`. Chatbot lấy thêm đường dẫn dài 1–2 cạnh quanh mỗi node để bổ sung ngữ cảnh. Câu hỏi quy chế hoặc câu hỏi mở thường đi qua tầng này.
+4. **Trả lời.** Qwen3 dùng dữ liệu truy xuất được để trả lời bằng tiếng Việt, giữ riêng thông tin từng ngành, khóa và hệ. Backend lọc emoji và biểu tượng trang trí trong phản hồi.
 
-### 2. Quy trình nạp dữ liệu bởi Quản trị viên (Human-in-the-loop)
+| Câu hỏi ví dụ | Cách xử lý |
+| --- | --- |
+| Ngành KHMT có bao nhiêu học phần? | Đếm mã học phần duy nhất riêng cho từng khóa và hệ có dữ liệu, gồm danh mục tự chọn. Trả số liệu trực tiếp từ truy vấn. |
+| KHMT khóa 51 có bao nhiêu tín chỉ? | Lấy tổng tín chỉ đã lưu trong chương trình đào tạo theo khóa. |
+| CT174 có những môn tiên quyết nào? | Tra quan hệ tiên quyết tối đa 5 cấp và học phần song hành. |
+| Đã học CT101 thì đăng ký CT174 được không? | Đối chiếu các ràng buộc học phần với danh sách đã hoàn thành. |
+| Quy định về bảo lưu kết quả học tập là gì? | Tìm trích đoạn quy chế và các node liên quan trong đồ thị. |
 
-```mermaid
-flowchart LR
-    A[Admin upload PDF] --> B["Module xử lý PDF (PyMuPDF + PDFPlumber)"]
-    B --> C["JSON trung gian (Nodes & Relationships)"]
-    C --> D["Admin kiểm tra & chỉnh sửa"]
-    D -- "Xác nhận nạp" --> E["Chuẩn hóa ID, tạo text & vector BGE-M3"]
-    E --> F["Nạp vào Neo4j Graph Database"]
+Số học phần phản ánh các mã đã được nạp vào đồ thị. Khi thiếu khóa hoặc hệ, kết quả thống kê hiển thị từng phiên bản chương trình có dữ liệu. Với câu hỏi mở ngoài các mẫu, mức độ đầy đủ phụ thuộc vào các trích đoạn và quan hệ truy xuất được.
+
+Neo4j tạo chỉ mục khi backend khởi động và khi ingestion chuẩn bị nạp dữ liệu. Các chỉ mục gồm `hocphan_names_fulltext`, `nganh_names_fulltext`, `khoikienthuc_fulltext` và `global_knowledge_index`.
+
+## Nạp và duyệt tài liệu
+
+1. Quản trị viên tải PDF lên tại `/admin`. Backend đưa tệp vào hàng đợi và dùng PyMuPDF, pdfplumber cùng Ollama để trích xuất dữ liệu.
+2. Backend lưu PDF, bản trích xuất trung gian và trạng thái xử lý trong `backend/storage/`. Quản trị viên kiểm tra thông tin chương trình, học phần và cảnh báo trích xuất trước khi xác nhận nạp.
+3. Backend chuẩn hóa định danh, tạo embedding BGE-M3 rồi lưu node, quan hệ và liên kết tài liệu nguồn vào Neo4j.
+
+Đồ thị liên kết chương trình với ngành qua `THUOC_VE`, với khối kiến thức qua `CO_KHOI_KIEN_THUC` và với học phần qua `GOM_HOC_PHAN`. Học phần tự chọn có thể nằm trong `YeuCauTuChon` hoặc `NhomHocPhanTuChon`. Quan hệ `YEU_CAU_TIEN_QUYET` đi từ học phần cần đăng ký đến học phần cần học trước. Cạnh `TRICH_XUAT_TU` lưu thông tin theo từng tài liệu để chatbot phân biệt các phiên bản dùng chung mã học phần. Với tài liệu cũ thiếu chi tiết trên cạnh nguồn, dùng **Trích xuất lại nếu PDF đã có** để bổ sung dữ liệu.
+
+Chatbot và ingestion dùng chung [danh mục ngành và đơn vị](backend/app/data/academic_catalog.json). Mỗi ngành có mã gốc, tên chính thức, bí danh và danh sách mã chương trình chất lượng cao nếu có. Khi cập nhật danh mục, đối chiếu bí danh với tài liệu gốc và khởi động lại backend để tải danh mục mới.
+
+## Chạy cục bộ
+
+Cần Python 3.11, Node.js từ 20.9, Neo4j 5.26 hoặc Aura hỗ trợ chỉ mục vector, và Ollama đang chạy.
+
+Từ thư mục gốc dự án:
+
+```bash
+cp .env.example .env
+ollama pull qwen3:4b-instruct
 ```
 
-1. **Tiếp nhận & Phân tích PDF**: Sử dụng `PyMuPDF` để trích xuất văn bản và `PDFPlumber` để trích xuất bảng biểu (xử lý các ô gộp/merged cells), nhận diện tiêu đề theo cấu trúc phân cấp thành cây section.
-2. **Trích xuất thực thể & JSON trung gian**: Ánh xạ thông tin tổng quan, học phần, khối kiến thức, chuẩn đầu ra... thành cấu trúc JSON gồm `nodes` và `relationships`.
-3. **Kiểm duyệt dữ liệu**: Trả dữ liệu JSON về giao diện quản trị để Admin rà soát, chỉnh sửa trước khi xác nhận nạp vào hệ thống.
-4. **Vector hóa & Nạp Neo4j**: Tạo định danh duy nhất (`id`), tổng hợp thuộc tính `text`, sinh vector `embedding` bằng **BGE-M3**, thiết lập ràng buộc duy nhất (`unique constraints`), nạp nodes/edges và đánh chỉ mục (index).
+Đặt thông tin kết nối Neo4j trong `.env`. `OLLAMA_MODEL_3B` và `OLLAMA_MODEL_7B` lần lượt cấu hình model định tuyến và trả lời, mặc định cả hai dùng `qwen3:4b-instruct`. `OLLAMA_INGEST_MODEL` cấu hình model trích xuất cho ingestion. BGE-M3 chạy trên CPU theo mặc định và lưu trọng số ở `my_model_weights/bge_m3` trừ khi đã cấu hình `EMBEDDING_CACHE_FOLDER`.
 
----
-
-## Lược đồ Đồ thị Tri thức (CTĐT Graph Schema)
-
-Hệ thống mô hình hóa dữ liệu Chương trình đào tạo theo chuẩn Thông tư 17/2021/TT-BGDĐT xoay quanh thực thể trung tâm `ChuongTrinhDaoTao`:
-
-- **21 loại Node**: `ChuongTrinhDaoTao`, `HocPhan`, `KhoiKienThuc`, `Nganh`, `Khoa`, `BoMon`, `TrinhDo`, `LoaiVanBang`, `HinhThucDaoTao`, `PhuongThucDaoTao`, `MucTieuDaoTao`, `ChuanDauRa`, `DoiTuongTuyenSinh`, `DieuKienTotNghiep`, `ViTriViecLam`, `KhaNangHocTap`, `VanBanPhapLy`, `ChuanThamKhao`, `DanhGiaKiemDinh`, `NhomHocPhanTuChon`, `YeuCauTuChon`.
-  - Mỗi node đều có thêm thuộc tính `text` (mô tả ngữ nghĩa cô đọng) và `embedding` (vector `BGE-M3`).
-- **Các nhóm quan hệ chính**:
-  - Phân cấp & tổ chức: `THUOC_VE` (`ChuongTrinhDaoTao` → `Nganh` → `BoMon` / `Khoa`).
-  - Mô tả chương trình: `DAO_TAO`, `CAP`, `CO`, `YEU_CAU`, `DAT_DUOC`.
-  - Cấu trúc học phần: `GOM` (`ChuongTrinhDaoTao` / `KhoiKienThuc` / `YeuCauTuChon` / `NhomHocPhanTuChon` → `HocPhan`), `DOI_VOI`.
-  - Ràng buộc học thuật: `YEU_CAU_TIEN_QUYET`, `CO_THE_SONG_HANH`.
-  - Tham chiếu & pháp lý: `BAN_HANH_THEO`, `THAM_CHIEU`.
-
----
-
-## Công nghệ sử dụng
-
-- **Mô hình ngôn ngữ lớn (LLM)**: `Qwen3.5-9B` (triển khai qua Ollama).
-- **Mô hình Embedding**: `BAAI/bge-m3` (`BGE-M3`).
-- **Cơ sở dữ liệu đồ thị**: Neo4j (Local + Neo4j Aura).
-- **Backend**: Python, FastAPI, Uvicorn, LlamaIndex, PyMuPDF (`fitz`), `pdfplumber`, `python-jose`, `httpx`.
-- **Frontend**: Next.js 16, React 19, TypeScript, Tailwind CSS v4, `react-markdown`, `remark-gfm`.
-
----
-
-## Cấu trúc thư mục
-
-```text
-.
-├── backend/
-│   ├── app/
-│   │   ├── api/            # Endpoints: auth.py, chat.py, graph.py, deps.py
-│   │   ├── core/           # Cấu hình bảo mật JWT (security.py)
-│   │   ├── db/             # Kết nối Neo4j driver (neo4j.py)
-│   │   ├── scripts/        # ETL PDF, xử lý CTĐT, quy chế, embedding & build graph
-│   │   ├── services/       # Pipeline xử lý hội thoại, truy xuất Graph/Vector, gọi LLM
-│   │   └── main.py         # Entrypoint FastAPI
-│   └── requirements.txt    # Danh sách thư viện Python
-├── frontend/
-│   ├── app/
-│   │   ├── admin/          # Giao diện đăng nhập, upload PDF & kiểm duyệt dữ liệu (/admin)
-│   │   ├── api/chat/       # Next.js API route proxy tới FastAPI /chat
-│   │   ├── page.tsx        # Giao diện Chatbot CICTBot (/)
-│   │   └── layout.tsx
-│   └── package.json
-├── data/                   # Dữ liệu mẫu (PDF CTĐT K50/K51, quy chế, tập đánh giá)
-├── uploads/                # Thư mục lưu trữ file PDF được upload từ trang Admin
-└── .env                    # Biến môi trường
-```
-
----
-
-## Cấu hình biến môi trường (`.env`)
-
-Tạo file `.env` ở thư mục gốc (hoặc trong `backend/.env`):
-
-```env
-# Neo4j
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=your_neo4j_password
-NEO4J_DATABASE=neo4j
-AURA_INSTANCEID=
-
-# Ollama (khuyến nghị cấu hình model Qwen3.5-9B theo thiết kế hệ thống)
-OLLAMA_HOST=http://localhost:11434
-OLLAMA_MODEL_7B=qwen3.5:9b
-OLLAMA_MODEL_3B=qwen3.5:9b
-OLLAMA_TIMEOUT_SECONDS=180
-OLLAMA_NUM_GPU=
-
-# Embedding & HuggingFace
-HF_TOKEN=your_huggingface_token
-EMBEDDING_DEVICE=cuda # hoặc cpu / mps (để trống để tự động nhận diện)
-```
-
----
-
-## Hướng dẫn cài đặt và chạy
-
-### 1. Yêu cầu hệ thống
-- Python 3.10+
-- Node.js 18+ (hoặc 20+)
-- Neo4j Database (Local hoặc Neo4j Aura)
-- [Ollama](https://ollama.com/) đang chạy và đã pull model `qwen3.5:9b` (hoặc model tương ứng trong `.env`)
-
-### 2. Chạy Backend (FastAPI)
+### Backend
 
 ```bash
 cd backend
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-API docs (Swagger UI): `http://localhost:8000/docs`.
+### Frontend
 
-### 3. Chạy Frontend (Next.js)
+Trong terminal khác, từ thư mục gốc dự án:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Truy cập ứng dụng:
-- **Chatbot CICTBot**: `http://localhost:3000`
-- **Trang Quản trị**: `http://localhost:3000/admin` (tài khoản mặc định trong `backend/app/api/auth.py`: `admin` / `123456` — cần thay đổi trước khi triển khai thực tế).
+- Chatbot tại `http://localhost:3000`.
+- Quản trị tại `http://localhost:3000/admin`. Mã nguồn hiện có tài khoản phát triển `admin` / `123456`. Cấu hình xác thực này dành cho chạy cục bộ.
+- Swagger tại `http://localhost:8000/docs`.
 
----
+### Kiểm thử
 
-## API Endpoints chính
+Trong thư mục `backend`, sau khi kích hoạt môi trường ảo:
 
-| Method | Endpoint | Mô tả | Yêu cầu Auth |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/` | Kiểm tra trạng thái API | Không |
-| `POST` | `/chat` | Gửi câu hỏi tới chatbot GraphRAG | Không |
-| `POST` | `/admin/login` | Đăng nhập lấy JWT access token | Không |
-| `POST` | `/graph/upload` | Upload PDF & đưa vào hàng đợi ingestion | Admin JWT |
-| `GET` | `/graph/upload/status/{job_id}` | Kiểm tra tiến độ xử lý file PDF | Admin JWT |
+```bash
+python -m pytest -q tests
+```
+
+## Điểm vào mã nguồn
+
+| Đường dẫn | Trách nhiệm |
+| --- | --- |
+| `backend/app/services/chat_service.py` | Định tuyến, tạo prompt và làm sạch câu trả lời |
+| `backend/app/services/entity_linker.py` | Chuẩn hóa mã, bí danh và tên thực thể |
+| `backend/app/services/cypher_templates.py` | Các mẫu truy vấn Cypher, gồm thống kê số học phần |
+| `backend/app/services/retrieval_service.py` | Điều phối truy xuất hai tầng |
+| `backend/app/db/search_indexes.py` | Khởi tạo chỉ mục Neo4j |
+| `backend/app/api/graph.py` | API quản trị tài liệu, xử lý và duyệt ingestion |
+| `frontend/app/` | Giao diện chatbot, proxy API và trang quản trị |
+
+API chính gồm `POST /chat` để hỏi chatbot, `POST /admin/login` để lấy JWT, `POST /graph/upload` để tải tài liệu và `GET /graph/upload/status/{job_id}` để kiểm tra tiến độ.
+
+Tài liệu đề xuất trong workspace nằm tại `updates/cai_tien_chatbot.md` và `updates/cai_tien_ingest.md`.
